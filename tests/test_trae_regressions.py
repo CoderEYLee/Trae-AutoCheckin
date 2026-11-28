@@ -299,5 +299,79 @@ class TraeTelegramPushTests(unittest.TestCase):
         self.assertIn("RuntimeError", output.getvalue())
 
 
+class TraeTokenRefreshFallbackTests(unittest.TestCase):
+    """轮换链断掉时要能退回 Secret 里的原始 refreshToken，并把真实错误码报出来。"""
+
+    def test_apply_cache_remembers_env_refresh_token(self):
+        account = {"accessToken": "", "refreshToken": "NEW_SECRET", "uid": "42"}
+        cache = {"42": {"accessToken": "CACHED_AT", "refreshToken": "OLD_CACHED",
+                        "expiresAt": int(time.time()) + 3600}}
+        with redirect_stdout(io.StringIO()):
+            CHECKIN.apply_cache([account], cache)
+        self.assertEqual("OLD_CACHED", account["refreshToken"])
+        self.assertEqual("NEW_SECRET", account["_envRefreshToken"])
+
+    def test_ensure_token_falls_back_to_env_token_when_chain_is_dead(self):
+        account = {"refreshToken": "OLD_CACHED", "_envRefreshToken": "NEW_SECRET", "uid": "42"}
+        calls = []
+
+        def fake_refresh(refresh_token, keys=None):
+            calls.append(refresh_token)
+            if refresh_token == "OLD_CACHED":
+                return None, None, "refresh http=400 code=20101", 20101
+            return "FRESH_AT", "FRESH_RT", "ok", 0
+
+        with patch.object(CHECKIN, "refresh", side_effect=fake_refresh), \
+                patch.object(CHECKIN, "device_keys_for", return_value=None), \
+                patch.object(CHECKIN, "put_cache"), \
+                patch.object(CHECKIN, "persist_tokens"):
+            ok, _ = CHECKIN.ensure_token(account, {})
+        self.assertTrue(ok)
+        self.assertEqual(["OLD_CACHED", "NEW_SECRET"], calls)
+        self.assertEqual("FRESH_AT", account["accessToken"])
+        self.assertEqual("FRESH_RT", account["refreshToken"])
+
+    def test_ensure_token_does_not_retry_on_network_error(self):
+        account = {"refreshToken": "OLD", "_envRefreshToken": "NEW"}
+        calls = []
+
+        def fake_refresh(refresh_token, keys=None):
+            calls.append(refresh_token)
+            return None, None, "refresh http=-1 timed out", -1
+
+        with patch.object(CHECKIN, "refresh", side_effect=fake_refresh), \
+                patch.object(CHECKIN, "device_keys_for", return_value=None), \
+                patch.object(CHECKIN, "put_cache"), \
+                patch.object(CHECKIN, "persist_tokens"):
+            ok, _ = CHECKIN.ensure_token(account, {})
+        self.assertFalse(ok)
+        self.assertEqual(["OLD"], calls)
+
+    def test_checkin_account_reports_refresh_error_code(self):
+        account = {"accessToken": "token", "deviceId": "device",
+                   "refreshToken": "rt", "name": "tester"}
+        with patch.object(CHECKIN, "device_id_for", return_value="device"), \
+                patch.object(CHECKIN, "status_of", return_value=(None, None, None, 1001, "{}")), \
+                patch.object(CHECKIN, "ensure_token",
+                             return_value=(False, "refresh http=400 code=20101")):
+            with redirect_stdout(io.StringIO()):
+                result = CHECKIN.checkin_account(account, {})
+        self.assertEqual("鉴权失败", result["status"])
+        self.assertIn("20101", result["detail"])
+        self.assertIn("重新登录", result["detail"])
+
+    def test_checkin_account_does_not_blame_refresh_when_it_succeeded(self):
+        account = {"accessToken": "token", "deviceId": "device",
+                   "refreshToken": "rt", "name": "tester"}
+        with patch.object(CHECKIN, "device_id_for", return_value="device"), \
+                patch.object(CHECKIN, "status_of", return_value=(None, None, None, 1001, "{}")), \
+                patch.object(CHECKIN, "ensure_token", return_value=(True, "已刷新 accessToken")):
+            with redirect_stdout(io.StringIO()):
+                result = CHECKIN.checkin_account(account, {})
+        self.assertEqual("鉴权失败", result["status"])
+        self.assertIn("自动续期已成功", result["detail"])
+        self.assertNotIn("需重新登录", result["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

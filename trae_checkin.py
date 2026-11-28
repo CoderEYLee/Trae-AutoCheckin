@@ -461,6 +461,10 @@ def apply_cache(accounts, cache=None):
             # 只有缓存里的 token 比环境变量里的更新（有效期更大）才覆盖，
             # 否则环境变量里刚换上的新 token 会被旧缓存顶回去。
             if int(rec.get('expiresAt') or 0) >= _jwt_exp(a.get('accessToken') or ''):
+                # 记下环境变量（Secret）里的原始 refreshToken 再覆盖：缓存里的轮换链
+                # 一旦失效，续期会退回这串再试一次，否则用户重新登录后更新的 Secret
+                # 会被旧缓存一直架空（refreshToken-only 模式下环境变量权重恒为 0）。
+                a.setdefault('_envRefreshToken', (a.get('refreshToken') or '').strip())
                 a['accessToken'] = rec['accessToken']
                 if rec.get('refreshToken'):
                     a['refreshToken'] = rec['refreshToken']
@@ -791,6 +795,9 @@ def device_proof(path, refresh_token, keys, client_id=None, platform_code='IDE_P
 def refresh(refresh_token, keys=None):
     """用 refreshToken 换新 accessToken；Trae 会同时轮换 refreshToken。
 
+    返回 (accessToken, refreshToken, msg, code)：code 为业务错误码，
+    网络失败为 -1，成功为 0 —— 调用方据此决定要不要换另一串 token 重试。
+
     新版接口要求带设备证明（DeviceProof + DeviceInfo），缺了会返回 20405；
     这里优先走带证明的新端点，没有设备材料时退回旧端点（会失败但错误更清楚）。
     """
@@ -828,12 +835,27 @@ def refresh(refresh_token, keys=None):
         status, text = _post(EP_EXCHANGE, {'Content-Type': 'application/json',
                                            'Accept': 'application/json', 'User-Agent': UA}, body)
     if status >= 400 or status < 0:
-        return None, None, 'refresh http=%s %s' % (status, _explain_refresh_err(text))
+        code = -1 if status < 0 else _refresh_err_code(text)
+        return None, None, 'refresh http=%s %s' % (status, _explain_refresh_err(text)), code
     try:
         res = json.loads(text)['Result']
-        return res.get('Token'), res.get('RefreshToken'), 'ok'
+        return res.get('Token'), res.get('RefreshToken'), 'ok', 0
     except Exception as e:
-        return None, None, 'parse refresh: %s %s' % (e, text[:200])
+        return None, None, 'parse refresh: %s %s' % (e, text[:200]), None
+
+
+def _refresh_err_code(text):
+    """从续期失败响应里取业务错误码（20101 / 10101 / 20405 …）；取不到返回 None。"""
+    try:
+        d = json.loads(text)
+    except Exception:
+        return None
+    err = (d.get('ResponseMetadata') or {}).get('Error') or {}
+    raw = err.get('Code', d.get('code'))
+    try:
+        return int(raw) if raw is not None and raw != '' else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _explain_refresh_err(text):
@@ -890,23 +912,42 @@ def _jwt_exp(token):
     return 0
 
 
+RT_NO_RETRY_CODES = (-1, 20405)   # 网络故障 / 缺设备证明：换另一串 token 也没用
+
+
 def ensure_token(acc, cache):
-    """accessToken 缺失时直接续期；返回 (ok, msg)。续期成功即回写缓存与账号文件。"""
-    if not acc.get('refreshToken'):
+    """accessToken 缺失/失效时续期；返回 (ok, msg)。续期成功即回写缓存与账号文件。
+
+    先用当前（缓存里最新的）refreshToken；若服务端判定它失效，再退回环境变量
+    （Secret）里的原始 refreshToken 试一次。典型场景：用户重新登录后更新了
+    Secret，但 Actions Cache 里还留着已失效的旧轮换链 —— 不兜底的话新 token
+    永远轮不上，Actions 会一直卡在「鉴权失败」且无法自愈。
+    """
+    rt_list = []
+    for rt in (acc.get('refreshToken'), acc.get('_envRefreshToken')):
+        rt = (rt or '').strip() if isinstance(rt, str) else ''
+        if rt and rt not in rt_list:
+            rt_list.append(rt)
+    if not rt_list:
         return False, '无 refreshToken，无法刷新'
     try:
         keys = device_keys_for(acc)
     except Exception:
         keys = None
-    new_at, new_rt, msg = refresh(acc['refreshToken'], keys)
-    if not new_at:
-        return False, msg
-    acc['accessToken'] = new_at
-    if new_rt:
-        acc['refreshToken'] = new_rt
-    put_cache(cache, acc)
-    persist_tokens(acc)
-    return True, '已刷新 accessToken'
+    msg = '无 refreshToken，无法刷新'
+    for rt in rt_list:
+        new_at, new_rt, msg, code = refresh(rt, keys)
+        if new_at:
+            acc['accessToken'] = new_at
+            if new_rt:
+                acc['refreshToken'] = new_rt
+            acc.pop('_envRefreshToken', None)   # 已换到新链，旧 Secret token 不再有价值
+            put_cache(cache, acc)
+            persist_tokens(acc)
+            return True, '已刷新 accessToken'
+        if code in RT_NO_RETRY_CODES:
+            break      # 网络/缺设备证明：换另一串 token 也没意义
+    return False, msg
 
 
 def persist_tokens(acc):
@@ -1451,14 +1492,17 @@ def checkin_account(acc, cache):
     log_head('📡 %s 签到状态查询' % name)
 
     checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['deviceId'])
+    refresh_err = None      # None=本轮没尝试续期；''=续期成功；其它=续期失败原因
     if code in AUTH_FAIL_CODES and acc.get('refreshToken'):
         print('🔑 [刷新] 检测到 code=%s 鉴权失败，尝试刷新 token ...' % code)
         ok, msg = ensure_token(acc, cache)
         if ok:
             print('✅ [刷新] token 已更新')
             checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['deviceId'])
+            refresh_err = ''
         else:
             print('❌ [刷新] 失败: %s' % msg)
+            refresh_err = msg
     print('📊 [状态] 今日已签: %s   积分: %s   开放: %s' % (checked_in, credits, enable))
 
     if checked_in:
@@ -1474,7 +1518,17 @@ def checkin_account(acc, cache):
     if code in AUTH_FAIL_CODES:
         result['icon'] = '🔑'
         result['status'] = '鉴权失败'
-        result['detail'] = 'token 无效且自动续期失败，需重新登录取新 refreshToken'
+        if refresh_err:
+            # 续期本身就失败 → refreshToken 轮换链断了，只能重新登录换新 token
+            result['detail'] = ('token 无效且自动续期失败（%s），'
+                                '需重新登录取新 refreshToken') % refresh_err
+        elif refresh_err == '':
+            # 续期成功但服务端仍拒绝 → 不是 token 过期，别误导用户去重登
+            result['detail'] = ('自动续期已成功，但服务端仍返回 code=%s：'
+                                '多与设备证明/产品线不匹配或账号状态有关') % code
+        else:
+            result['detail'] = ('token 无效（code=%s），该账号没有 refreshToken，'
+                                '无法自动续期') % code
         print('❌ [结果] 鉴权失败（硬失败）')
         return result
     # 状态查询本身不通（HTTP 异常 / 非 JSON）→ 先不发 claim，等下一轮

@@ -75,6 +75,8 @@ jobs:
           TRAE_PEAK_HOURS: ${{ secrets.TRAE_PEAK_HOURS }}
           TRAE_PEAK_COOLDOWN_MIN: ${{ secrets.TRAE_PEAK_COOLDOWN_MIN }}
           TRAE_CIRCUIT: ${{ secrets.TRAE_CIRCUIT }}
+          TRAE_FOLLOWUP_TRIES: '3'
+          TRAE_FOLLOWUP_WAIT_SEC: '90'
           TRAE_ROTATE: ${{ secrets.TRAE_ROTATE }}
           TRAE_VERIFY_CLAIM: ${{ secrets.TRAE_VERIFY_CLAIM }}
           QYWX_TOKEN: ${{ secrets.QYWX_TOKEN }}

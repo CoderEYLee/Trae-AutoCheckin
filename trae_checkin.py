@@ -15,7 +15,7 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   • 设备分离   登录 / 续期继续使用客户端真实设备证明；签到每轮生成新的 16 位数字设备号
   • 一轮全签   默认每轮把所有未签账号全签掉，签到、领取、回查复用本轮临时设备号
   • 抗 9074    签到请求体为 `{}`，每轮新设备号避免长期复用同一设备指纹
-  • 失败让路   本轮没签成的交给下一轮 cron 补签，不硬轰、不拖其它账号下水
+  • 失败让路   本轮 9074 先按间隔换新临时设备号补签；仍不成再交给下一轮 cron，不硬轰
   • 积分余额   签到后用 entitlement 接口查真实余额，推送里直接给数字
   • 多路推送   企业微信群机器人 / PushPlus / 飞书自定义机器人 / Telegram，多账号结果一目了然
 
@@ -50,6 +50,8 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   TRAE_PEAK_HOURS          早窗小时（可选，默认 0；支持 0 / 0,23 / 0-1）
   TRAE_PEAK_COOLDOWN_MIN   早窗内冷却分钟数（可选，默认 12）
   TRAE_CIRCUIT             设 1 恢复旧熔断：一个账号 9074 就全体收工（默认关）
+  TRAE_FOLLOWUP_TRIES      本轮内 9074 补签次数（可选，默认 2；设 0 关闭，只等下轮 cron）
+  TRAE_FOLLOWUP_WAIT_SEC   每次补签前等待秒数（可选，默认 90，另加 0~20s 抖动）
   TRAE_VERIFY_CLAIM        领取后同设备号回查确认（可选，默认开；设 0 关闭）
   TRAE_DEVICE_BRAND        设备品牌请求头（可选，默认不发，对应桌面端 device_model）
   TRAE_DEVICE_KEY_PEM      设备 ECDSA 私钥（新版续期必需，--export-keys 导出）
@@ -524,6 +526,19 @@ def set_cooldown(key, minutes):
             json.dump(st, fh, ensure_ascii=False, indent=2)
     except Exception as e:
         print('⚠️  [冷却] 写入失败: %s' % e)
+
+
+def clear_cooldown(key):
+    """清掉账号冷却，供本轮内补签使用（仍保持 claim 单发，只是允许隔一会换新设备号再试）。"""
+    st = load_state()
+    if str(key) not in (st.get('cooldown') or {}):
+        return
+    del st['cooldown'][str(key)]
+    try:
+        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
+            json.dump(st, fh, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print('⚠️  [冷却] 清除失败: %s' % e)
 
 
 def cooldown_left(key, state=None):
@@ -1304,7 +1319,7 @@ def claim_with_retry(acc, cache, device_id=None):
         if code in ALREADY_CODES:
             return False, code, msg, None
     if is_rate(code, status):
-        print('⏳ [限流] 本轮放弃，等下轮 cron 自动补签')
+        print('⏳ [限流] 本轮该设备号放弃；若开启同轮补签会换新临时设备号再试')
     return False, code, msg, None
 
 
@@ -1565,7 +1580,7 @@ def checkin_account(acc, cache):
     elif code == RATE_CODE:
         result['icon'] = '⏳'
         result['status'] = '待重试'
-        result['detail'] = '参与用户太多(9074)，本轮未签成，下轮 cron 自动补签'
+        result['detail'] = '参与用户太多(9074)，本轮未签成，等待同轮补签或下轮 cron'
         print('⏳ [结果] %s' % result['detail'])
     else:
         result['icon'] = '❌'
@@ -1587,6 +1602,8 @@ SOFT = ('待重试',)               # 限流类，冷却到点由 cron 补签，
 DEAD = ('未开放', '鉴权失败')      # 需要人工处理
 COOLDOWN_MIN = 55                # 平时 9074 冷却分钟数（实测 8 小时后仍未解除，一小时一试）
 PEAK_COOLDOWN_MIN = 12           # 早窗内的短冷却，好让下一轮还在窗口里补签
+FOLLOWUP_TRIES = 2               # 本轮内 9074 额外补签次数（Actions 稀疏 cron 时很关键）
+FOLLOWUP_WAIT_SEC = 90           # 每次补签前等待秒数，避免当场连发拉长惩罚窗口
 GAP_MIN, GAP_MAX = 12, 25        # 实测 25s 间隔可让相邻账号连续签到成功
 
 
@@ -1629,6 +1646,7 @@ def main():
         time.sleep(wait)
 
     prev_claimed = False
+    follow_accs = []  # 本轮命中 9074、需要同轮换号补签的账号
     for idx, acc in enumerate(batch):
         # 只有上一次真的发过 claim 才需要错峰；纯只读的 status 查询不必等待，
         # 否则"全部已签到"的巡检也要白等一分多钟。
@@ -1643,6 +1661,8 @@ def main():
                 # 所以不再"连坐"：失败的记冷却，后面的账号继续签。
                 # 想恢复旧行为（一个被限就全体收工）设 TRAE_CIRCUIT=1。
                 results.append(r)
+                if '9074' in (r.get('detail') or ''):
+                    follow_accs.append(acc)
                 if os.getenv('TRAE_CIRCUIT', '0').strip() == '1':
                     rest = len(batch) - idx - 1
                     if rest > 0:
@@ -1659,6 +1679,60 @@ def main():
             prev_claimed = False
             results.append({'name': acc.get('_name', '?'), 'uid': acc.get('uid', '-'),
                             'icon': '❌', 'status': '异常', 'credits': '-', 'detail': str(e)})
+
+    # Actions 只有稀疏的外部 cron（例如早/晚各一次）时，「等下轮 cron」可能隔很多小时。
+    # 这里在同一进程内按间隔换新临时设备号补签；claim 仍保持单发，不连续硬轰。
+    try:
+        follow_tries = max(0, int(os.getenv('TRAE_FOLLOWUP_TRIES', str(FOLLOWUP_TRIES))))
+    except Exception:
+        follow_tries = FOLLOWUP_TRIES
+    try:
+        follow_wait = max(30, int(os.getenv('TRAE_FOLLOWUP_WAIT_SEC', str(FOLLOWUP_WAIT_SEC))))
+    except Exception:
+        follow_wait = FOLLOWUP_WAIT_SEC
+
+    def _result_key(r):
+        return str(r.get('uid') or '').strip() or str(r.get('name') or '').strip()
+
+    def _replace_result(new_r):
+        key = _result_key(new_r)
+        for i, old in enumerate(results):
+            if _result_key(old) == key:
+                results[i] = new_r
+                return
+        results.append(new_r)
+
+    for attempt in range(1, follow_tries + 1):
+        if not follow_accs:
+            break
+        wait = follow_wait + random.randint(0, 20)
+        names = '、'.join(a.get('_name') or a.get('name') or _acct_key(a) for a in follow_accs)
+        print('🔁 [补签] 第 %d/%d 次同轮补签：等待 %d 秒后为 %s 换新临时设备号重试'
+              % (attempt, follow_tries, wait, names))
+        time.sleep(wait)
+        next_follow = []
+        for acc in follow_accs:
+            clear_cooldown(_acct_key(acc))
+            try:
+                r = checkin_account(acc, cache)
+            except Exception as e:
+                r = {'name': acc.get('_name', '?'), 'uid': acc.get('uid', '-'),
+                     'icon': '❌', 'status': '异常', 'credits': '-', 'detail': str(e)}
+            if r['status'] in ('签到成功', '已签到'):
+                mark_done(_acct_key(acc), {'status': r['status'], 'credits': r.get('credits'),
+                                           'at': bj()})
+                _replace_result(r)
+                continue
+            if r['status'] == '待重试' and '9074' in (r.get('detail') or ''):
+                if attempt >= follow_tries:
+                    r = dict(r)
+                    r['detail'] = ('参与用户太多(9074)，同轮补签 %d 次仍未签成，'
+                                   '下轮 cron 自动补签') % follow_tries
+                _replace_result(r)
+                next_follow.append(acc)
+                continue
+            _replace_result(r)
+        follow_accs = next_follow
 
     ok_n = sum(1 for r in results if r['status'] == '签到成功')
     already_n = sum(1 for r in results if r['status'] == '已签到')

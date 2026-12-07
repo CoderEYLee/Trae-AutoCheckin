@@ -66,6 +66,64 @@ class TraeAlreadyCheckedInTests(unittest.TestCase):
         self.assertIsNone(points)
         self.assertEqual(1, claim.call_count)
 
+
+    def test_main_followup_retries_9074_then_succeeds(self):
+        """Sparse cron needs in-process follow-up: first 9074, later round signs in."""
+        acc = {
+            "accessToken": "token",
+            "deviceId": "device",
+            "uid": "u1",
+            "_name": "n1",
+            "refreshToken": "refresh",
+        }
+        first = {
+            "name": "n1",
+            "uid": "u1",
+            "icon": "⏳",
+            "status": "待重试",
+            "credits": "-",
+            "detail": "参与用户太多(9074)，本轮未签成，等待同轮补签或下轮 cron",
+            "_claimed": True,
+        }
+        second = {
+            "name": "n1",
+            "uid": "u1",
+            "icon": "✅",
+            "status": "签到成功",
+            "credits": 12,
+            "detail": "签到成功",
+            "_claimed": True,
+        }
+        with patch.dict(
+            os.environ,
+            {"TRAE_FOLLOWUP_TRIES": "1", "TRAE_FOLLOWUP_WAIT_SEC": "30", "TRAE_JITTER": "0"},
+        ), patch.object(CHECKIN, "load_accounts", return_value=[acc]), patch.object(
+            CHECKIN, "load_cache", return_value={}
+        ), patch.object(
+            CHECKIN,
+            "load_state",
+            return_value={"date": "2099-01-01", "done": {}, "cooldown": {}},
+        ), patch.object(
+            CHECKIN, "pick_batch", side_effect=lambda pending: pending
+        ), patch.object(
+            CHECKIN, "checkin_account", side_effect=[first, second]
+        ) as checkin, patch.object(
+            CHECKIN, "mark_done"
+        ) as mark_done, patch.object(
+            CHECKIN, "clear_cooldown"
+        ) as clear_cd, patch.object(
+            CHECKIN, "push"
+        ), patch.object(
+            CHECKIN.time, "sleep"
+        ) as sleep, patch.object(
+            CHECKIN.random, "randint", return_value=0
+        ), redirect_stdout(io.StringIO()):
+            CHECKIN.main()
+        self.assertEqual(2, checkin.call_count)
+        clear_cd.assert_called()
+        mark_done.assert_called()
+        self.assertTrue(any(c.args and c.args[0] >= 30 for c in sleep.call_args_list))
+
     def test_checkin_account_reports_9004_as_signed(self):
         account = {"accessToken": "token", "deviceId": "device", "name": "tester"}
         with patch.object(CHECKIN, "device_id_for", return_value="device"), \

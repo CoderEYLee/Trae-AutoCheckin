@@ -63,7 +63,7 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   TRAE_ACCOUNT_DIR         账号 JSON 所在目录（可选，用于回写轮换后的 refreshToken）
   QYWX_TOKEN               企业微信群机器人 Webhook key（可选，也兼容 WECHAT_WEBHOOK）
   PLUSPLUS_TOKEN           PushPlus token（可选；兼容 PLUSHPLUS_TOKEN / PUSHPLUS_TOKEN）
-  FEISHU_WEBHOOK           飞书自定义机器人 Webhook 完整地址（可选，也兼容 FEISHU_HOOK）
+  FEISHU_WEBHOOK           飞书自定义机器人 Webhook 完整地址（可选，也兼容 FEISHU_HOOK；推送为互动卡片 2.0）
   TG_BOT_TOKEN             Telegram Bot token（可选，由 @BotFather 获取）
   TG_CHAT_ID               Telegram chat id（可选；与 TG_BOT_TOKEN 同时填写才推送）
 
@@ -1398,7 +1398,10 @@ def notify_pushplus(title, content):
 
 
 def notify_feishu(title, content):
-    """飞书自定义机器人，纯文本；返回是否发送。Webhook 绝不打印。"""
+    """飞书自定义机器人，互动卡片 JSON schema 2.0；返回是否发送。Webhook 绝不打印。
+
+    锁屏摘要(config.summary)与群内正文(body)使用同一段文案，便于对比效果。
+    """
     url = FEISHU_WEBHOOK
     if not url.startswith('https://open.feishu.cn/open-apis/bot/v2/hook/'):
         return False
@@ -1408,11 +1411,41 @@ def notify_feishu(title, content):
         source += "  https://github.com/%s.git" % repo
     now = bj()
     head = title or "TRAE 的定时任务通知（每日自动领 TRAE 积分）"
-    body = "%s\n%s\n\n%s\n%s" % (now, head, content, source)
+    # 锁屏摘要与群内正文保持一致（时间+标题+正文+来源）
+    card_text = "%s\n%s\n\n%s\n%s" % (now, head, content, source)
+    header_title = str(head).replace("\n", " ").strip() or "通知"
+    payload = {
+        "msg_type": "interactive",
+        "card": {
+            "schema": "2.0",
+            "config": {
+                "update_multi": True,
+                "width_mode": "fill",
+                "summary": {
+                    "content": card_text
+                }
+            },
+            "header": {
+                "title": {
+                    "tag": "plain_text",
+                    "content": header_title
+                },
+                "template": "blue"
+            },
+            "body": {
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": card_text
+                    }
+                ]
+            }
+        }
+    }
     try:
         req = urllib.request.Request(
             url,
-            data=json.dumps({"msg_type": "text", "content": {"text": body}}).encode("utf-8"),
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")

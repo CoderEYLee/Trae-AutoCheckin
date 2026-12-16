@@ -1418,7 +1418,7 @@ def notify_feishu(title, content):
     content = '\n'.join(lines).lstrip('\n')
     # 锁屏摘要与群内正文保持一致（正文+来源），时间在标题栏
     card_text = "%s\n%s" % (content, source)
-    header_title = "账号签到（TRAE）"
+    header_title = "TRAE签到（github）"
     payload = {
         "msg_type": "interactive",
         "card": {

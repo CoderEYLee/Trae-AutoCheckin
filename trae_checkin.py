@@ -1445,7 +1445,12 @@ def notify_feishu(title, content):
                 "elements": [
                     {
                         "tag": "markdown",
-                        "content": card_text
+                        "content": content
+                    },
+                    {"tag": "hr"},
+                    {
+                        "tag": "markdown",
+                        "content": source
                     }
                 ]
             }

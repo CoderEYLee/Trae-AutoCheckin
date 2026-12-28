@@ -12,10 +12,10 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   • 链式续期   refreshToken 会轮换，脚本自动回写最新值，长期不失效
   • 多账号     TRAE_ACCOUNTS(JSON) / TRAE_REFRESH_TOKEN[_N] / 桌面端凭据 三种配法均可
   • 自动解密   直接读 Trae 客户端 storage.json，免抓包免手抄 token
-  • 设备分离   登录 / 续期继续使用客户端真实设备证明；签到每轮生成新的 16 位数字设备号
-  • 一轮全签   默认每轮把所有未签账号全签掉，签到、领取、回查复用本轮临时设备号
-  • 抗 9074    签到请求体为 `{}`，每轮新设备号避免长期复用同一设备指纹
-  • 失败让路   本轮 9074 先按间隔换新临时设备号补签；仍不成再交给下一轮 cron，不硬轰
+  • 设备一致   登录 / 续期 / 签到都使用账号已注册的真实设备号
+  • 一轮全签   默认每轮把所有未签账号全签掉，签到、领取、回查复用账号真实设备号
+  • 抗 9074    签到请求体为 `{}`，复用账号真实设备号，避免随机号被设备检查拒绝
+  • 失败让路   本轮 9074 先按间隔用账号真实设备号补签；仍不成再交给下一轮 cron，不硬轰
   • 积分余额   签到后用 entitlement 接口查真实余额，推送里直接给数字
   • 多路推送   企业微信群机器人 / PushPlus / 飞书自定义机器人 / Telegram，多账号结果一目了然
 
@@ -43,7 +43,7 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   TRAE_ACCESS_TOKEN        单账号 accessToken（可选）
   TRAE_ICUBE_AUTH          桌面端加密凭据串（可选，自动解密）
   TRAE_STORAGE_PATH        storage.json 路径（可选，自动读取并解密）
-  TRAE_DEVICE_ID[_N]       登录 / 续期设备证明用的设备号（签到会另用每轮临时 16 位号）
+  TRAE_DEVICE_ID[_N]       登录 / 续期 / 签到共用的设备号（优先用真实注册设备号）
   TRAE_BATCH               每轮签几个账号（可选，默认 all 一轮全签；设 1 按小时轮换）
   TRAE_JITTER              启动随机抖动（可选，默认开；设 0 关闭 0~20s 错峰等待）
   TRAE_COOLDOWN_MIN        平时 9074 冷却分钟数（可选，默认 55）
@@ -91,8 +91,8 @@ TRAE AutoCheckin · TRAE 每日自动签到（抗 9074 限流版）
   当日去重           已签成功的账号当天不再请求接口，重复触发定时任务不浪费额度
 
 📌 特别说明
-  • 签到接口使用每轮新建的 16 位数字 x-device-id；同一轮的状态、领取、回查必须完全一致。
-  • 每个账号每轮生成独立临时设备号；登录和续期仍使用真实设备证明。
+  • 签到接口使用账号已注册的真实设备号 x-device-id（device_id_for 选出的 acc['deviceId']）；
+    状态、领取、回查必须用同一个号 —— 每轮随机号会被设备检查拒成 9074。
   • refreshToken 是轮换链：每次续期都会产生新值，脚本会写回缓存与账号文件，
     请勿在多处同时使用同一账号，否则会互相使对方 token 失效。
   • 只有"refreshToken 也续期失败"才算硬失败；限流等软失败会照常推送结果。
@@ -518,7 +518,7 @@ def cooldown_minutes():
 
 def set_cooldown(key, minutes):
     """9074 后给该账号记一个冷却时间：短时间反复戳只会延长限流窗口，
-    冷却到点后下一轮会用新的临时设备号补签。"""
+    冷却到点后下一轮会复用账号真实设备号补签。"""
     st = load_state()
     st['cooldown'][str(key)] = time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + minutes * 60))
     try:
@@ -529,7 +529,7 @@ def set_cooldown(key, minutes):
 
 
 def clear_cooldown(key):
-    """清掉账号冷却，供本轮内补签使用（仍保持 claim 单发，只是允许隔一会换新设备号再试）。"""
+    """清掉账号冷却，供本轮内补签使用（仍保持 claim 单发，只是允许隔一会再用账号真实设备号重试）。"""
     st = load_state()
     if str(key) not in (st.get('cooldown') or {}):
         return
@@ -603,7 +603,7 @@ def log_head(title):
 
 
 # ══════════════════ HTTP（强制直连，不走系统代理） ══════════════════
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_opener = urllib.request.build_opener()  # 尊重 http_proxy/https_proxy 环境变量
 
 
 def _post(url, headers, body='{}', timeout=30):
@@ -1091,7 +1091,7 @@ def pick_batch(pending):
     TRAE_BATCH=all 一轮全签（靠账号间错峰 + 熔断兜底），TRAE_BATCH=2 一轮签 2 个。"""
     raw = os.getenv('TRAE_BATCH', '').strip().lower()
     if raw in ('all', '0', ''):
-        return pending          # 默认一轮全签，9074 由下一轮新临时设备号补签
+        return pending          # 默认一轮全签，9074 由下一轮复用账号真实设备号补签
     if pending and in_peak_hour():
         return pending        # 早窗容量最松，一轮把剩下的全签掉（账号间照常错峰）
     try:
@@ -1270,7 +1270,7 @@ def reward_credits(payload):
 
 def status_of(token, device_id):
     """返回 (checked_in, credits, enable, code, raw)；查询不通时前三项为 None。
-    请求体固定为空 JSON，本轮签到、领取和回查复用同一个临时设备号。"""
+    请求体固定为空 JSON，本轮签到、领取和回查复用账号真实设备号。"""
     status, text = _post(EP_STATUS, ug_headers(token, device_id), REQ_BODY)
     try:
         d = json.loads(text)
@@ -1300,7 +1300,7 @@ def is_rate(code, status):
 
 def claim_with_retry(acc, cache, device_id=None):
     """每账号本轮只发一次 claim；仅鉴权失败时允许刷新 token 后重发一次。
-    9074 立即收工，由下一轮新的临时设备号补签。"""
+    9074 立即收工，由同轮补签或下一轮复用账号真实设备号补签。"""
     status, code, msg, points = claim(
         acc['accessToken'], device_id or acc.get('deviceId'))
     if code == 0:
@@ -1319,7 +1319,7 @@ def claim_with_retry(acc, cache, device_id=None):
         if code in ALREADY_CODES:
             return False, code, msg, None
     if is_rate(code, status):
-        print('⏳ [限流] 本轮该设备号放弃；若开启同轮补签会换新临时设备号再试')
+        print('⏳ [限流] 本轮该设备号放弃；若开启同轮补签会稍后用账号真实设备号再试')
     return False, code, msg, None
 
 
@@ -1521,7 +1521,10 @@ def checkin_account(acc, cache):
             return result
 
     acc['deviceId'] = device_id_for(acc, acc.get('deviceId', ''))
-    checkin_device_id = fresh_checkin_device_id()
+    # 与官方客户端 / dsh-connect-plus 插件一致：status / claim / 回查复用账号已注册的
+    # 真实设备号（device_id_for 已按 _realDid > 手动 deviceId > 持久化 > 稳定兜底 选好）。
+    # 每轮随机设备号会被上游设备检查拒成 9074（见 #8 / #20）。
+    checkin_device_id = acc['deviceId']
     print('📱 [签到设备号] %s: %s' % (name, checkin_device_id))
     log_head('📡 %s 签到状态查询' % name)
 
@@ -1728,7 +1731,7 @@ def main():
                             'icon': '❌', 'status': '异常', 'credits': '-', 'detail': str(e)})
 
     # Actions 只有稀疏的外部 cron（例如早/晚各一次）时，「等下轮 cron」可能隔很多小时。
-    # 这里在同一进程内按间隔换新临时设备号补签；claim 仍保持单发，不连续硬轰。
+    # 这里在同一进程内按间隔补签，签到复用账号真实设备号；claim 仍保持单发，不连续硬轰。
     try:
         follow_tries = max(0, int(os.getenv('TRAE_FOLLOWUP_TRIES', str(FOLLOWUP_TRIES))))
     except Exception:
@@ -1754,7 +1757,7 @@ def main():
             break
         wait = follow_wait + random.randint(0, 20)
         names = '、'.join(a.get('_name') or a.get('name') or _acct_key(a) for a in follow_accs)
-        print('🔁 [补签] 第 %d/%d 次同轮补签：等待 %d 秒后为 %s 换新临时设备号重试'
+        print('🔁 [补签] 第 %d/%d 次同轮补签：等待 %d 秒后为 %s 用账号真实设备号重试'
               % (attempt, follow_tries, wait, names))
         time.sleep(wait)
         next_follow = []
